@@ -330,36 +330,74 @@ def _trajectory_stats(probs: List[float]) -> dict:
     if len(arr) < 2:
         return {
             "n_points": int(len(arr)),
+            "n_steps": 0,
             "total_variation": None,
+            "mean_abs_delta": None,
             "max_jump": None,
             "oscillation_count": None,
         }
     diffs = np.diff(arr)
     signs = np.sign(diffs[np.abs(diffs) > 1e-8])
     oscillations = int(np.sum(signs[1:] != signs[:-1])) if len(signs) >= 2 else 0
+    tv = float(np.abs(diffs).sum())
     return {
         "n_points": int(len(arr)),
-        "total_variation": float(np.abs(diffs).sum()),
+        "n_steps": int(len(diffs)),
+        "total_variation": tv,
+        # TV / n_steps: per-step movement, comparable across record lengths.
+        "mean_abs_delta": tv / len(diffs),
         "max_jump": float(np.abs(diffs).max()),
         "oscillation_count": oscillations,
     }
 
 
-def run_prefix_volatility(method_name, method, dataset, device, cfg) -> dict:
-    """Measure how predictions evolve over progressively longer prefixes."""
+def run_prefix_volatility(method_name, method, dataset, device, cfg,
+                          keep_steps: bool = False) -> dict:
+    """
+    Measure how predictions evolve over progressively longer prefixes.
+
+    With ``keep_steps`` the result also carries ``steps``: one row per scored
+    prefix with its prefix length (number of time points), elapsed hours at the
+    prefix's last time point, predicted probability and ``abs_delta`` =
+    |p(L) - p(L-1)|. ``abs_delta`` is None for a patient's first scored prefix
+    and whenever prefix L-1 has no prediction, so every step is a single-point
+    extension.
+    """
     pref_records, index = prefix_records(dataset.records)
     if not pref_records:
-        return {"n_patients": 0, "rows": [], "summary": {}}
+        out = {"n_patients": 0, "rows": [], "summary": {}}
+        if keep_steps:
+            out["steps"] = []
+        return out
     preds = predict_patient_probs(
         method_name, method, _dataset(pref_records, dataset), device,
         cfg.batch_size, cfg.n_ode_samples, cfg.seed,
     )
+    times_by_pid = {str(r["patient_id"]): np.asarray(r["times"], dtype=float)
+                    for r in dataset.records}
     rows = []
+    steps = []
     for pid, pref_ids in index.items():
         probs = []
-        for pref_id in pref_ids:
-            if pref_id in preds:
-                probs.append(preds[pref_id]["prob"])
+        prev_prob = None
+        # prefix_records emits prefixes of length 2..T in order.
+        for L, pref_id in enumerate(pref_ids, start=2):
+            pred = preds.get(pref_id)
+            if pred is None:
+                prev_prob = None
+                continue
+            prob = float(pred["prob"])
+            probs.append(prob)
+            if keep_steps:
+                steps.append({
+                    "patient_id": pid,
+                    "prefix_length": L,
+                    "elapsed_hours": float(times_by_pid[pid][L - 1]),
+                    "prob": prob,
+                    "abs_delta": abs(prob - prev_prob) if prev_prob is not None else None,
+                    "label": float(pred["label"]),
+                })
+            prev_prob = prob
         stats = _trajectory_stats(probs)
         if stats["total_variation"] is None:
             continue
@@ -373,15 +411,19 @@ def run_prefix_volatility(method_name, method, dataset, device, cfg) -> dict:
             "median": float(np.median(vals)) if len(vals) else None,
         }
 
-    return {
+    out = {
         "n_patients": int(len(rows)),
         "summary": {
             "total_variation": _summ("total_variation"),
+            "mean_abs_delta": _summ("mean_abs_delta"),
             "max_jump": _summ("max_jump"),
             "oscillation_count": _summ("oscillation_count"),
         },
         "rows": rows,
     }
+    if keep_steps:
+        out["steps"] = steps
+    return out
 
 
 def run_timestamp_stretching(method_name, method, dataset, device, cfg) -> dict:
